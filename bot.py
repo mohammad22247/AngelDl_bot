@@ -14,10 +14,12 @@ Long polling — no public port needed (except the local API server's own localh
 """
 import asyncio
 import html as _html
+import json
 import logging
 import os
 import re as _re
 import sqlite3
+import subprocess
 import tempfile
 import time
 from datetime import date, datetime
@@ -46,6 +48,11 @@ FORCE_JOIN_URLS = {ch: _url_list[i] for i, ch in enumerate(FORCE_CHANNELS) if i 
 ADMIN_IDS = {int(x) for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip()}
 DB_PATH = os.environ.get("DB_PATH", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data.db"))
 LOCAL_API = os.environ.get("LOCAL_BOT_API", "").rstrip("/")
+# Clean-IP CONNECT proxy (mohammad server) for YouTube: the Oracle IP is
+# bot-checked by YouTube ("Sign in to confirm you're not a bot"). Set in
+# .env as YT_PROXY=http://angel:<secret>@92.6.167.167:18080 (secret lives
+# only in .env + /root/ytproxy/secret on the mohammad server, never in code).
+YT_PROXY = os.environ.get("YT_PROXY", "").strip()
 MB = 1024 * 1024
 API_MAX = 2000 * MB if LOCAL_API else 49 * MB   # local Bot API server raises the cap
 API_MAX_MB = API_MAX // MB
@@ -1089,7 +1096,60 @@ async def post_draft_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 
 # ---------------- downloader ----------------
+# YouTube is bot-checked from this server (angel627) AND its video data
+# 403s through the ytproxy. The mohammad server (92.6.167.167) has a clean
+# IP for YouTube, so YouTube downloads run there via SSH and the file is
+# scp'd back. Root on angel627 has an SSH key authorised on mohammad
+# (comment 'dlbot-to-mohammad'). Other sites download locally (Instagram
+# works direct; TikTok is IP-blocked on both servers — see below).
+MOHAMMAD_SSH = ["ssh", "-o", "IdentitiesOnly=yes", "-i", "/root/.ssh/id_ed25519",
+                "-o", "StrictHostKeyChecking=yes",
+                "-o", "UserKnownHostsFile=/root/.ssh/known_hosts",
+                "ubuntu@92.6.167.167"]
+MOHAMMAD_SCP = ["scp", "-o", "IdentitiesOnly=yes", "-i", "/root/.ssh/id_ed25519",
+                "-o", "StrictHostKeyChecking=yes",
+                "-o", "UserKnownHostsFile=/root/.ssh/known_hosts"]
+
+
+def _is_youtube(url: str) -> bool:
+    return "youtu.be/" in url or "youtube.com/" in url
+
+
+def download_via_mohammad(url: str, outdir: str, max_mb: int) -> tuple[str, dict]:
+    """Download a YouTube URL on the mohammad server, scp the file back."""
+    remote_dir = "/tmp/dlbot-remote"
+    cmd = MOHAMMAD_SSH + [
+        "python3", "/home/ubuntu/yt-remote-download.py",
+        url, str(max_mb), remote_dir,
+    ]
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    out = (p.stdout or "").strip().splitlines()
+    result = None
+    for line in out:
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                result = json.loads(line)
+            except Exception:
+                pass
+    if p.returncode != 0 or not result or "error" in result:
+        err = (result or {}).get("error") or (p.stderr or "")[-300:] or "remote download failed"
+        raise RuntimeError(f"remote download failed: {err}")
+    remote_file = result["file"]
+    local_file = os.path.join(outdir, os.path.basename(remote_file))
+    cp = subprocess.run(MOHAMMAD_SCP + [f"ubuntu@92.6.167.167:{remote_file}", local_file],
+                        capture_output=True, text=True, timeout=600)
+    if cp.returncode != 0 or not os.path.exists(local_file):
+        raise RuntimeError(f"scp back failed: {(cp.stderr or '')[-200:]}")
+    # Best-effort cleanup of the remote file.
+    subprocess.run(MOHAMMAD_SSH + ["rm", "-f", remote_file],
+                   capture_output=True, timeout=60)
+    return local_file, {"title": result.get("title") or ""}
+
+
 def download(url: str, outdir: str, max_mb: int) -> tuple[str, dict]:
+    if _is_youtube(url):
+        return download_via_mohammad(url, outdir, max_mb)
     cap = max_mb * MB
     opts = {
         "outtmpl": os.path.join(outdir, "%(title).80s.%(ext)s"),
