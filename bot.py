@@ -1115,6 +1115,62 @@ def _is_youtube(url: str) -> bool:
     return "youtu.be/" in url or "youtube.com/" in url
 
 
+def _is_tiktok(url: str) -> bool:
+    u = url.lower()
+    return ("tiktok.com/" in u or "vt.tiktok.com/" in u
+            or "vm.tiktok.com/" in u)
+
+
+def download_tiktok(url: str, outdir: str, max_mb: int) -> tuple[str, dict]:
+    """Download a TikTok video via the tikwm API.
+
+    TikTok IP-blocks both Oracle servers, so yt-dlp cannot reach
+    tiktok.com at all. tikwm (a free no-key API) resolves the video and
+    returns a direct no-watermark CDN link (tiktokcdn), which downloads
+    fine from this server. Short share links (vm/vt.tiktok.com) are
+    resolved to the full URL first.
+    """
+    import urllib.request
+    import urllib.parse
+    # Resolve short links to the full tiktok.com URL.
+    if "vt.tiktok.com/" in url or "vm.tiktok.com/" in url:
+        try:
+            req = urllib.request.Request(url, method="HEAD",
+                                         headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                url = r.geturl()
+        except Exception:
+            pass
+    api = ("https://www.tikwm.com/api/?url="
+           + urllib.parse.quote(url, safe=""))
+    req = urllib.request.Request(api, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        data = json.loads(r.read().decode("utf-8", "replace"))
+    if data.get("code") != 0 or not (data.get("data") or {}).get("play"):
+        raise RuntimeError(f"tikwm failed: {data.get('msg') or data.get('code')}")
+    d = data["data"]
+    play = d["play"]
+    title = d.get("title") or ""
+    # Sanitize the title for a filename.
+    safe = _re.sub(r"[\\/:*?\"<>|]", "_", title).strip()[:80] or "tiktok"
+    path = os.path.join(outdir, safe + ".mp4")
+    req = urllib.request.Request(play, headers={
+        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                       "AppleWebKit/537.36 (KHTML, like Gecko) "
+                       "Chrome/120.0 Safari/537.36"),
+        "Referer": "https://www.tiktok.com/",
+    })
+    with urllib.request.urlopen(req, timeout=120) as r, open(path, "wb") as f:
+        while True:
+            chunk = r.read(1 << 20)
+            if not chunk:
+                break
+            f.write(chunk)
+            if os.path.getsize(path) > max_mb * MB:
+                raise RuntimeError("file too big")
+    return path, {"title": title}
+
+
 def download_via_mohammad(url: str, outdir: str, max_mb: int) -> tuple[str, dict]:
     """Download a YouTube URL on the mohammad server, scp the file back."""
     remote_dir = "/tmp/dlbot-remote"
@@ -1150,6 +1206,8 @@ def download_via_mohammad(url: str, outdir: str, max_mb: int) -> tuple[str, dict
 def download(url: str, outdir: str, max_mb: int) -> tuple[str, dict]:
     if _is_youtube(url):
         return download_via_mohammad(url, outdir, max_mb)
+    if _is_tiktok(url):
+        return download_tiktok(url, outdir, max_mb)
     cap = max_mb * MB
     opts = {
         "outtmpl": os.path.join(outdir, "%(title).80s.%(ext)s"),
